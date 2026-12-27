@@ -4,9 +4,9 @@ import CoreGraphics
 import Foundation
 import UniformTypeIdentifiers
 
-// MARK: - Configuration & Preferences
+// MARK: - Configuration, Preferences & Media Helper
 
-private enum AppConfig {
+enum AppConfig {
     static let bundleID = Bundle.main.bundleIdentifier ?? "com.zephyrfan.livewallpaper"
     static let launchAgentLabel = "com.zephyrfan.livewallpaper"
     static let maxCachedVideos = 3
@@ -17,14 +17,79 @@ private enum AppConfig {
         return base.appendingPathComponent(bundleID, isDirectory: true)
     }
 
+    static var supportDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return base.appendingPathComponent(bundleID, isDirectory: true)
+    }
+
     static var launchAgentURL: URL {
         URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
     }
 }
 
+enum WallpaperMediaHelper {
+    static func cachedVideoURL(for sourceURL: URL) -> URL {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: sourceURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = Int64((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+        let safeBase = sourceURL.deletingPathExtension().lastPathComponent
+        return AppConfig.cacheDir.appendingPathComponent("\(safeBase)-\(size)-\(mtime).mov")
+    }
+
+    /// Creates an APFS copy-on-write clone inside Application Support so playback across logins
+    /// and app rebuilds is immune to macOS Documents/Desktop/Downloads TCC folder prompts.
+    static func stageActiveVideo(from videoURL: URL) -> URL {
+        let fm = FileManager.default
+        let dir = AppConfig.supportDir
+        if videoURL.standardizedFileURL.deletingLastPathComponent() == dir.standardizedFileURL {
+            return videoURL
+        }
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let ext = videoURL.pathExtension.isEmpty ? "mov" : videoURL.pathExtension.lowercased()
+            let target = dir.appendingPathComponent("active.\(ext)")
+            if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for item in existing where item.lastPathComponent.hasPrefix("active.") {
+                    try? fm.removeItem(at: item)
+                }
+            }
+            try fm.copyItem(at: videoURL, to: target)
+            return target
+        } catch {
+            return videoURL
+        }
+    }
+
+    static func pruneCache(keeping limit: Int = AppConfig.maxCachedVideos, excluding keepURL: URL) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: AppConfig.cacheDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let movs = files
+            .filter { $0.pathExtension.lowercased() == "mov" && $0.path != keepURL.path }
+            .sorted { lhs, rhs in
+                let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return d1 > d2
+            }
+
+        let allowedOthers = max(0, limit - 1)
+        if movs.count > allowedOthers {
+            for stale in movs[allowedOthers...] {
+                try? fm.removeItem(at: stale)
+            }
+        }
+    }
+}
+
 private enum PrefKey {
     static let wallpaperPath = "wallpaperPath"
+    static let stagedVideoPath = "stagedVideoPath"
     static let fillMode = "fillMode"
     static let playbackRate = "playbackRate"
     static let pauseOnLowPower = "pauseOnLowPower"
@@ -137,6 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var looper: AVPlayerLooper?
     private var windows: [DesktopWindow] = []
     private var statusItem: NSStatusItem?
+    private var previewController: WallpaperPreviewController?
 
     private var currentSourceURL: URL?
     private var activeVideoURL: URL?
@@ -158,9 +224,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var speedItems: [Float: NSMenuItem] = [:]
 
     private let initialFileArg: String?
+    private let openPreviewOnLaunch: Bool
 
-    init(initialFileArg: String?) {
+    init(initialFileArg: String?, openPreviewOnLaunch: Bool) {
         self.initialFileArg = initialFileArg
+        self.openPreviewOnLaunch = openPreviewOnLaunch
         super.init()
     }
 
@@ -173,12 +241,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupStatusBar()
         registerSystemObservers()
 
-        if let path = initialFileArg ?? UserDefaults.standard.string(forKey: PrefKey.wallpaperPath),
-           FileManager.default.fileExists(atPath: path) {
-            loadWallpaper(from: URL(fileURLWithPath: path), persist: initialFileArg != nil)
+        let ud = UserDefaults.standard
+        let fm = FileManager.default
+        if let fileArg = initialFileArg, fm.isReadableFile(atPath: fileArg) {
+            loadWallpaper(from: URL(fileURLWithPath: fileArg), persist: true)
+        } else if let staged = ud.string(forKey: PrefKey.stagedVideoPath), fm.isReadableFile(atPath: staged) {
+            if let savedSrc = ud.string(forKey: PrefKey.wallpaperPath) {
+                currentSourceURL = URL(fileURLWithPath: savedSrc)
+            } else {
+                currentSourceURL = URL(fileURLWithPath: staged)
+            }
+            playVideo(at: URL(fileURLWithPath: staged))
+        } else if let savedSrc = ud.string(forKey: PrefKey.wallpaperPath), fm.isReadableFile(atPath: savedSrc) {
+            loadWallpaper(from: URL(fileURLWithPath: savedSrc), persist: true)
         } else {
             refreshMenuState()
         }
+
+        if openPreviewOnLaunch {
+            openPreviewWindow()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openPreviewWindow()
+        return true
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -188,6 +275,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        previewController?.close()
+        previewController = nil
         player.pause()
         looper?.disableLooping()
         clearWindows()
@@ -235,6 +324,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         titleItem.isEnabled = false
         menu.addItem(titleItem)
         menu.addItem(.separator())
+
+        let previewItem = NSMenuItem(title: "壁纸预览...", action: #selector(openPreviewWindow), keyEquivalent: "v")
+        previewItem.target = self
+        menu.addItem(previewItem)
 
         togglePlayItem = NSMenuItem(title: "暂停播放", action: #selector(togglePlayPause), keyEquivalent: "p")
         togglePlayItem.target = self
@@ -366,7 +459,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func rebuildWindows() {
-        guard activeVideoURL != nil else {
+        guard let videoURL = activeVideoURL,
+              FileManager.default.isReadableFile(atPath: videoURL.path) else {
             clearWindows()
             return
         }
@@ -396,8 +490,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Wallpaper Loading & Playback
 
     private func loadWallpaper(from url: URL, persist: Bool) {
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            showAlert(title: "找不到壁纸文件", message: url.lastPathComponent)
+        guard FileManager.default.isReadableFile(atPath: url.path) else {
+            showAlert(title: "无法读取壁纸文件", message: url.lastPathComponent)
             return
         }
 
@@ -408,15 +502,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let ext = url.pathExtension.lowercased()
         if ext == "webp" || ext == "gif" {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            let mtime = Int64((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
-            let safeBase = url.deletingPathExtension().lastPathComponent
-            let cachedMov = AppConfig.cacheDir.appendingPathComponent("\(safeBase)-\(size)-\(mtime).mov")
-
-            if FileManager.default.fileExists(atPath: cachedMov.path) {
-                if persist { UserDefaults.standard.set(url.path, forKey: PrefKey.wallpaperPath) }
-                playVideo(at: cachedMov)
+            let cachedMov = WallpaperMediaHelper.cachedVideoURL(for: url)
+            if FileManager.default.isReadableFile(atPath: cachedMov.path) {
+                let staged = WallpaperMediaHelper.stageActiveVideo(from: cachedMov)
+                if persist { persistSelection(source: url, staged: staged) }
+                playVideo(at: staged)
                 return
             }
 
@@ -425,12 +515,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 do {
                     try AnimatedImageConverter.convertToMOV(inputURL: url, outputURL: cachedMov)
-                    Self.pruneCache(keeping: AppConfig.maxCachedVideos, excluding: cachedMov)
+                    WallpaperMediaHelper.pruneCache(excluding: cachedMov)
+                    let staged = WallpaperMediaHelper.stageActiveVideo(from: cachedMov)
                     DispatchQueue.main.async {
                         guard let self, self.loadToken == token else { return }
                         self.isConverting = false
-                        if persist { UserDefaults.standard.set(url.path, forKey: PrefKey.wallpaperPath) }
-                        self.playVideo(at: cachedMov)
+                        if persist { self.persistSelection(source: url, staged: staged) }
+                        self.playVideo(at: staged)
                     }
                 } catch {
                     DispatchQueue.main.async {
@@ -443,12 +534,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         } else {
-            if persist { UserDefaults.standard.set(url.path, forKey: PrefKey.wallpaperPath) }
-            playVideo(at: url)
+            let staged = WallpaperMediaHelper.stageActiveVideo(from: url)
+            if persist { persistSelection(source: url, staged: staged) }
+            playVideo(at: staged)
         }
     }
 
+    private func persistSelection(source: URL, staged: URL) {
+        let ud = UserDefaults.standard
+        ud.set(source.path, forKey: PrefKey.wallpaperPath)
+        ud.set(staged.path, forKey: PrefKey.stagedVideoPath)
+    }
+
     private func playVideo(at videoURL: URL) {
+        guard FileManager.default.isReadableFile(atPath: videoURL.path) else {
+            clearWindows()
+            refreshMenuState()
+            return
+        }
         activeVideoURL = videoURL
         player.pause()
         looper?.disableLooping()
@@ -461,6 +564,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         rebuildWindows()
         syncPlaybackState()
+        syncPreviewWindowState()
     }
 
     private func syncPlaybackState() {
@@ -476,28 +580,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenuState()
     }
 
-    private static func pruneCache(keeping limit: Int, excluding keepURL: URL) {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(
-            at: AppConfig.cacheDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-
-        let movs = files
-            .filter { $0.pathExtension.lowercased() == "mov" && $0.path != keepURL.path }
-            .sorted { lhs, rhs in
-                let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return d1 > d2
-            }
-
-        let allowedOthers = max(0, limit - 1)
-        if movs.count > allowedOthers {
-            for stale in movs[allowedOthers...] {
-                try? fm.removeItem(at: stale)
-            }
-        }
+    private func syncPreviewWindowState() {
+        previewController?.updateDesktopState(
+            activeURL: currentSourceURL,
+            activePlayableURL: activeVideoURL,
+            fillMode: fillMode,
+            playbackRate: playbackRate
+        )
     }
 
     // MARK: - System Observers
@@ -551,7 +640,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.systemInactive = false
-            // Recover automatically if AVPlayerLooper failed during deep sleep / GPU reset
             if let videoURL = self.activeVideoURL,
                (self.looper?.status == .failed || self.player.currentItem?.status == .failed) {
                 self.playVideo(at: videoURL)
@@ -564,6 +652,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Menu Actions
 
+    @objc private func openPreviewWindow() {
+        NSApp.activate()
+        if let existing = previewController {
+            existing.updateDesktopState(
+                activeURL: currentSourceURL,
+                activePlayableURL: activeVideoURL,
+                fillMode: fillMode,
+                playbackRate: playbackRate
+            )
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let ctrl = WallpaperPreviewController(
+            activeURL: currentSourceURL,
+            activePlayableURL: activeVideoURL,
+            fillMode: fillMode,
+            playbackRate: playbackRate
+        )
+        ctrl.onApplyWallpaper = { [weak self] url, gravity in
+            guard let self else { return }
+            let fillChanged = (self.fillMode != gravity)
+            if fillChanged {
+                self.fillMode = gravity
+                UserDefaults.standard.set(gravity.rawValue, forKey: PrefKey.fillMode)
+            }
+            if url.standardizedFileURL == self.currentSourceURL?.standardizedFileURL {
+                if fillChanged {
+                    self.rebuildWindows()
+                    self.refreshMenuState()
+                    self.syncPreviewWindowState()
+                }
+            } else {
+                self.loadWallpaper(from: url, persist: true)
+            }
+        }
+        ctrl.onClose = { [weak self] in
+            self?.previewController = nil
+        }
+        previewController = ctrl
+        ctrl.showWindow(nil)
+        ctrl.window?.makeKeyAndOrderFront(nil)
+    }
+
     @objc private func togglePlayPause() {
         userPaused.toggle()
         syncPlaybackState()
@@ -575,6 +707,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(raw, forKey: PrefKey.fillMode)
         rebuildWindows()
         refreshMenuState()
+        syncPreviewWindowState()
     }
 
     @objc private func selectSpeed(_ sender: NSMenuItem) {
@@ -583,6 +716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(playbackRate, forKey: PrefKey.playbackRate)
         player.defaultRate = playbackRate
         syncPlaybackState()
+        syncPreviewWindowState()
     }
 
     @objc private func chooseWallpaper() {
@@ -654,6 +788,7 @@ if args.count >= 4 && args[1] == "--convert" {
 }
 
 let replaceExisting = args.contains("--replace")
+let openPreviewArg = args.contains("--preview")
 let positionalFile = args.dropFirst().first { !$0.hasPrefix("-") }
 
 let myPID = ProcessInfo.processInfo.processIdentifier
@@ -670,6 +805,6 @@ if !others.isEmpty {
 }
 
 let app = NSApplication.shared
-let delegate = AppDelegate(initialFileArg: positionalFile)
+let delegate = AppDelegate(initialFileArg: positionalFile, openPreviewOnLaunch: openPreviewArg)
 app.delegate = delegate
 app.run()

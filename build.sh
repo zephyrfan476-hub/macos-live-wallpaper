@@ -18,6 +18,7 @@ swiftc -Osize -whole-module-optimization -swift-version 5 \
   -framework ImageIO \
   -framework UniformTypeIdentifiers \
   "$SCRIPT_DIR/Sources/WebPConverter.swift" \
+  "$SCRIPT_DIR/Sources/PreviewWindow.swift" \
   "$SCRIPT_DIR/Sources/main.swift" \
   -o "$BIN_PATH"
 
