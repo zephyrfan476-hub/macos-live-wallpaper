@@ -3,110 +3,138 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
-import UniformTypeIdentifiers
 
-// MARK: - Drag & Drop Container View
+// MARK: - Thumbnail Card (Pure Frame Layout, Zero AutoLayout Overhead)
 
-private final class DropContainerView: NSVisualEffectView {
-    var onDropFile: ((URL) -> Void)?
+private final class ThumbnailCardView: NSView {
+    let fileURL: URL
+    private let thumbLayer = CALayer()
+    private let activeDot = CALayer()
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        registerForDraggedTypes([.fileURL])
+    var isSelected = false { didSet { refreshStyle() } }
+    var isActiveDesktop = false { didSet { refreshStyle() } }
+    var onSelect: ((URL) -> Void)?
+    var onApply: ((URL) -> Void)?
+
+    init(fileURL: URL, frame: NSRect) {
+        self.fileURL = fileURL
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+        toolTip = fileURL.lastPathComponent
+
+        let thumbFrame = NSRect(x: 4, y: 22, width: frame.width - 8, height: frame.height - 26)
+        thumbLayer.frame = thumbFrame
+        thumbLayer.backgroundColor = NSColor(white: 0.12, alpha: 1).cgColor
+        thumbLayer.cornerRadius = 6
+        thumbLayer.contentsGravity = .resizeAspectFill
+        thumbLayer.masksToBounds = true
+        layer?.addSublayer(thumbLayer)
+
+        activeDot.frame = NSRect(x: 9, y: thumbFrame.maxY - 13, width: 8, height: 8)
+        activeDot.backgroundColor = NSColor.systemGreen.cgColor
+        activeDot.cornerRadius = 4
+        activeDot.borderWidth = 1
+        activeDot.borderColor = NSColor.black.withAlphaComponent(0.5).cgColor
+        layer?.addSublayer(activeDot)
+
+        let ext = NSTextField(labelWithString: fileURL.pathExtension.uppercased())
+        ext.frame = NSRect(x: thumbFrame.maxX - 36, y: thumbFrame.minY + 4, width: 32, height: 14)
+        ext.font = .systemFont(ofSize: 9, weight: .semibold)
+        ext.textColor = .white
+        ext.alignment = .center
+        ext.wantsLayer = true
+        ext.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.62).cgColor
+        ext.layer?.cornerRadius = 4
+        ext.layer?.masksToBounds = true
+        addSubview(ext)
+
+        let title = NSTextField(labelWithString: fileURL.deletingPathExtension().lastPathComponent)
+        title.frame = NSRect(x: 6, y: 4, width: frame.width - 12, height: 15)
+        title.font = .systemFont(ofSize: 11)
+        title.lineBreakMode = .byTruncatingTail
+        title.alignment = .center
+        addSubview(title)
+
+        refreshStyle()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setThumbnail(_ cg: CGImage?) {
+        MediaSupport.noAnim { thumbLayer.contents = cg }
     }
 
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        registerForDraggedTypes([.fileURL])
+    private func refreshStyle() {
+        MediaSupport.noAnim {
+            activeDot.isHidden = !isActiveDesktop
+            layer?.backgroundColor = (isSelected ? NSColor.controlAccentColor.withAlphaComponent(0.22) : NSColor(white: 1, alpha: 0.04)).cgColor
+            layer?.borderWidth = isSelected ? 1.5 : 1
+            layer?.borderColor = (isSelected ? NSColor.controlAccentColor : NSColor(white: 1, alpha: 0.07)).cgColor
+        }
     }
 
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        extractSupportedURL(from: sender) != nil ? .copy : []
-    }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let url = extractSupportedURL(from: sender) else { return false }
-        onDropFile?(url)
-        return true
-    }
-
-    private func extractSupportedURL(from info: NSDraggingInfo) -> URL? {
-        guard let items = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [
-            .urlReadingFileURLsOnly: true,
-        ]) as? [URL] else { return nil }
-        let supportedExts: Set<String> = ["mov", "mp4", "m4v", "webp", "gif"]
-        return items.first { supportedExts.contains($0.pathExtension.lowercased()) }
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2 { onApply?(fileURL) } else { onSelect?(fileURL) }
     }
 }
 
-// MARK: - Aspect-Ratio Preview Stage View
+// MARK: - Root Preview View (Drop Target + Frame Layout + Stage)
 
-private final class PreviewStageView: NSView {
-    private let bezelView = NSView()
-    private let placeholderLayer = CALayer()
-    private let playerLayer = AVPlayerLayer()
-    private let statusBadge = NSVisualEffectView()
-    private let statusLabel = NSTextField(labelWithString: "")
-    private let spinner = NSProgressIndicator()
-    private let emptyLabel = NSTextField(labelWithString: "点击下方壁纸预览，或将视频 / 动态 WebP 拖到此处")
+private final class PreviewRootView: NSVisualEffectView {
+    let bezel = NSView()
+    let placeholderLayer = CALayer()
+    let playerLayer = AVPlayerLayer()
+    let emptyLabel = NSTextField(labelWithString: "点击下方壁纸预览，或将视频 / 动态 WebP 拖到此处")
+    let statusBadge = NSVisualEffectView()
+    let statusSpinner = NSProgressIndicator()
+    let statusLabel = NSTextField(labelWithString: "")
 
-    var screenAspectRatio: CGFloat = 16.0 / 10.0 {
-        didSet { needsLayout = true }
-    }
+    let fileNameLabel = NSTextField(labelWithString: "未选择壁纸")
+    let metaLabel = NSTextField(labelWithString: "")
+    let fillSegment = NSSegmentedControl(labels: ["铺满", "完整", "拉伸"], trackingMode: .selectOne, target: nil, action: nil)
+    let playPauseBtn = NSButton()
+    let applyBtn = NSButton(title: "应用到桌面", target: nil, action: nil)
 
-    var videoGravity: AVLayerVideoGravity = .resizeAspectFill {
-        didSet {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            playerLayer.videoGravity = videoGravity
-            placeholderLayer.contentsGravity = Self.contentsGravity(for: videoGravity)
-            CATransaction.commit()
-        }
-    }
+    let divider = NSBox()
+    let folderLabel = NSTextField(labelWithString: "壁纸目录")
+    let folderBtn = NSButton(title: "切换文件夹", target: nil, action: nil)
+    let fileBtn = NSButton(title: "选择文件", target: nil, action: nil)
+    let stripScroll = NSScrollView()
+    let stripDoc = NSView()
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setupUI()
-    }
+    var aspectRatio: CGFloat = 16.0 / 10.0 { didSet { needsLayout = true } }
+    var onDropFile: ((URL) -> Void)?
 
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        setupUI()
-    }
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        material = .underWindowBackground
+        blendingMode = .behindWindow
+        state = .active
+        autoresizingMask = [.width, .height]
+        registerForDraggedTypes([.fileURL])
 
-    private static func contentsGravity(for gravity: AVLayerVideoGravity) -> CALayerContentsGravity {
-        switch gravity {
-        case .resizeAspect: return .resizeAspect
-        case .resize: return .resize
-        default: return .resizeAspectFill
-        }
-    }
+        bezel.wantsLayer = true
+        bezel.layer?.backgroundColor = NSColor(white: 0.06, alpha: 1).cgColor
+        bezel.layer?.cornerRadius = 12
+        bezel.layer?.masksToBounds = true
+        bezel.layer?.borderWidth = 1
+        bezel.layer?.borderColor = NSColor(white: 1, alpha: 0.14).cgColor
+        addSubview(bezel)
 
-    private func setupUI() {
-        wantsLayer = true
-
-        bezelView.wantsLayer = true
-        bezelView.layer?.backgroundColor = NSColor(white: 0.06, alpha: 1).cgColor
-        bezelView.layer?.cornerRadius = 12
-        bezelView.layer?.masksToBounds = true
-        bezelView.layer?.borderWidth = 1
-        bezelView.layer?.borderColor = NSColor(white: 1, alpha: 0.14).cgColor
-        addSubview(bezelView)
-
-        placeholderLayer.contentsGravity = Self.contentsGravity(for: videoGravity)
+        placeholderLayer.contentsGravity = .resizeAspectFill
         placeholderLayer.masksToBounds = true
         placeholderLayer.isHidden = true
-        bezelView.layer?.addSublayer(placeholderLayer)
+        bezel.layer?.addSublayer(placeholderLayer)
 
-        playerLayer.videoGravity = videoGravity
+        playerLayer.videoGravity = .resizeAspectFill
         playerLayer.isHidden = true
-        bezelView.layer?.addSublayer(playerLayer)
+        bezel.layer?.addSublayer(playerLayer)
 
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.font = .systemFont(ofSize: 13)
         emptyLabel.alignment = .center
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        bezelView.addSubview(emptyLabel)
+        bezel.addSubview(emptyLabel)
 
         statusBadge.material = .hudWindow
         statusBadge.blendingMode = .withinWindow
@@ -115,252 +143,109 @@ private final class PreviewStageView: NSView {
         statusBadge.layer?.cornerRadius = 14
         statusBadge.layer?.masksToBounds = true
         statusBadge.isHidden = true
-        statusBadge.translatesAutoresizingMaskIntoConstraints = false
-
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-
+        statusSpinner.style = .spinning
+        statusSpinner.controlSize = .small
         statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        statusLabel.textColor = .labelColor
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        statusBadge.addSubview(spinner)
+        statusBadge.addSubview(statusSpinner)
         statusBadge.addSubview(statusLabel)
-        bezelView.addSubview(statusBadge)
+        bezel.addSubview(statusBadge)
 
-        NSLayoutConstraint.activate([
-            emptyLabel.centerXAnchor.constraint(equalTo: bezelView.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: bezelView.centerYAnchor),
+        fileNameLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        fileNameLabel.lineBreakMode = .byTruncatingMiddle
+        metaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        metaLabel.textColor = .secondaryLabelColor
+        metaLabel.lineBreakMode = .byTruncatingTail
 
-            statusBadge.centerXAnchor.constraint(equalTo: bezelView.centerXAnchor),
-            statusBadge.bottomAnchor.constraint(equalTo: bezelView.bottomAnchor, constant: -14),
-            statusBadge.heightAnchor.constraint(equalToConstant: 28),
+        fillSegment.segmentStyle = .rounded
+        fillSegment.controlSize = .small
+        playPauseBtn.bezelStyle = .rounded
+        playPauseBtn.controlSize = .small
+        playPauseBtn.toolTip = "暂停 / 播放预览（空格）"
+        applyBtn.bezelStyle = .rounded
+        applyBtn.keyEquivalent = "\r"
 
-            spinner.leadingAnchor.constraint(equalTo: statusBadge.leadingAnchor, constant: 10),
-            spinner.centerYAnchor.constraint(equalTo: statusBadge.centerYAnchor),
+        divider.boxType = .separator
+        folderLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        folderLabel.textColor = .secondaryLabelColor
+        folderLabel.lineBreakMode = .byTruncatingTail
+        folderBtn.bezelStyle = .rounded
+        folderBtn.controlSize = .small
+        fileBtn.bezelStyle = .rounded
+        fileBtn.controlSize = .small
 
-            statusLabel.leadingAnchor.constraint(equalTo: spinner.trailingAnchor, constant: 6),
-            statusLabel.trailingAnchor.constraint(equalTo: statusBadge.trailingAnchor, constant: -12),
-            statusLabel.centerYAnchor.constraint(equalTo: statusBadge.centerYAnchor),
-        ])
+        let clip = NSClipView()
+        clip.drawsBackground = false
+        stripScroll.contentView = clip
+        stripScroll.documentView = stripDoc
+        stripScroll.drawsBackground = false
+        stripScroll.hasHorizontalScroller = true
+        stripScroll.hasVerticalScroller = false
+        stripScroll.autohidesScrollers = true
+        stripScroll.borderType = .noBorder
+
+        for v: NSView in [fileNameLabel, metaLabel, fillSegment, playPauseBtn, applyBtn, divider, folderLabel, folderBtn, fileBtn, stripScroll] {
+            addSubview(v)
+        }
     }
+    required init?(coder: NSCoder) { fatalError() }
 
     override func layout() {
         super.layout()
-        let maxW = max(120, bounds.width)
-        let maxH = max(80, bounds.height)
-        let ratio = max(0.5, min(3.5, screenAspectRatio))
+        let w = bounds.width, h = bounds.height, pad: CGFloat = 20
 
-        var w = maxW
-        var h = w / ratio
-        if h > maxH {
-            h = maxH
-            w = h * ratio
-        }
-        bezelView.frame = NSRect(
-            x: ((bounds.width - w) / 2).rounded(),
-            y: ((bounds.height - h) / 2).rounded(),
-            width: w.rounded(),
-            height: h.rounded()
-        )
+        // Bottom strip
+        stripScroll.frame = NSRect(x: 16, y: 14, width: w - 32, height: 108)
+        let folderY: CGFloat = 128
+        fileBtn.frame = NSRect(x: w - pad - 68, y: folderY, width: 68, height: 22)
+        folderBtn.frame = NSRect(x: fileBtn.frame.minX - 86, y: folderY, width: 78, height: 22)
+        folderLabel.frame = NSRect(x: pad, y: folderY + 3, width: max(60, folderBtn.frame.minX - pad - 10), height: 16)
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        placeholderLayer.frame = bezelView.bounds
-        playerLayer.frame = bezelView.bounds
-        CATransaction.commit()
-    }
+        divider.frame = NSRect(x: 16, y: 158, width: w - 32, height: 1)
 
-    func attachPlayer(_ player: AVPlayer?) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        playerLayer.player = player
-        playerLayer.isHidden = (player == nil)
-        if player != nil {
-            placeholderLayer.isHidden = true
-            emptyLabel.isHidden = true
-        }
-        CATransaction.commit()
-    }
+        // Controls row
+        let ctrlY: CGFloat = 170
+        applyBtn.sizeToFit()
+        let applyW = max(92, applyBtn.frame.width + 8)
+        applyBtn.frame = NSRect(x: w - pad - applyW, y: ctrlY + 4, width: applyW, height: 28)
+        playPauseBtn.frame = NSRect(x: applyBtn.frame.minX - 38, y: ctrlY + 6, width: 30, height: 24)
+        fillSegment.frame = NSRect(x: playPauseBtn.frame.minX - 134, y: ctrlY + 6, width: 126, height: 24)
+        let infoW = max(80, fillSegment.frame.minX - pad - 12)
+        fileNameLabel.frame = NSRect(x: pad, y: ctrlY + 18, width: infoW, height: 18)
+        metaLabel.frame = NSRect(x: pad, y: ctrlY + 2, width: infoW, height: 15)
 
-    func showStaticPlaceholder(_ cgImage: CGImage?) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        placeholderLayer.contents = cgImage
-        placeholderLayer.isHidden = (cgImage == nil)
-        playerLayer.isHidden = true
-        emptyLabel.isHidden = (cgImage != nil)
-        CATransaction.commit()
-    }
+        // Screen-aspect bezel stage
+        let stageTop = h - 34, stageBottom = ctrlY + 48
+        let maxW = max(120, w - pad * 2), maxH = max(80, stageTop - stageBottom)
+        let r = max(0.5, min(3.5, aspectRatio))
+        var bw = maxW, bh = bw / r
+        if bh > maxH { bh = maxH; bw = bh * r }
+        bezel.frame = NSRect(x: ((w - bw) / 2).rounded(), y: (stageBottom + (maxH - bh) / 2).rounded(),
+                             width: bw.rounded(), height: bh.rounded())
 
-    func showEmpty(_ message: String) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        playerLayer.player = nil
-        playerLayer.isHidden = true
-        placeholderLayer.contents = nil
-        placeholderLayer.isHidden = true
-        CATransaction.commit()
-        emptyLabel.stringValue = message
-        emptyLabel.isHidden = false
-        setLoading(nil)
-    }
+        emptyLabel.frame = NSRect(x: 16, y: (bezel.bounds.height - 20) / 2, width: bezel.bounds.width - 32, height: 20)
+        statusLabel.sizeToFit()
+        let badgeW = statusLabel.frame.width + 44
+        statusBadge.frame = NSRect(x: ((bezel.bounds.width - badgeW) / 2).rounded(), y: 14, width: badgeW, height: 28)
+        statusSpinner.frame = NSRect(x: 10, y: 6, width: 16, height: 16)
+        statusLabel.frame = NSRect(x: 32, y: 6, width: statusLabel.frame.width + 4, height: 16)
 
-    func setLoading(_ text: String?) {
-        if let text {
-            statusLabel.stringValue = text
-            statusBadge.isHidden = false
-            spinner.startAnimation(nil)
-        } else {
-            spinner.stopAnimation(nil)
-            statusBadge.isHidden = true
-        }
-    }
-}
-
-// MARK: - Thumbnail Card View
-
-private final class ThumbnailCardView: NSView {
-    let fileURL: URL
-    private let thumbContainer = NSView()
-    private let thumbLayer = CALayer()
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let extBadge = NSTextField(labelWithString: "")
-    private let activeDot = NSView()
-
-    var isSelected = false { didSet { updateAppearance() } }
-    var isActiveDesktop = false { didSet { updateAppearance() } }
-    var onSelect: ((URL) -> Void)?
-    var onApply: ((URL) -> Void)?
-
-    init(fileURL: URL) {
-        self.fileURL = fileURL
-        super.init(frame: NSRect(x: 0, y: 0, width: 132, height: 96))
-        setupUI()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func setupUI() {
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.masksToBounds = true
-        toolTip = fileURL.lastPathComponent
-
-        thumbContainer.wantsLayer = true
-        thumbContainer.layer?.backgroundColor = NSColor(white: 0.12, alpha: 1).cgColor
-        thumbContainer.layer?.cornerRadius = 6
-        thumbContainer.layer?.masksToBounds = true
-        thumbContainer.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(thumbContainer)
-
-        thumbLayer.contentsGravity = .resizeAspectFill
-        thumbLayer.masksToBounds = true
-        thumbContainer.layer?.addSublayer(thumbLayer)
-
-        extBadge.stringValue = fileURL.pathExtension.uppercased()
-        extBadge.font = .systemFont(ofSize: 9, weight: .semibold)
-        extBadge.textColor = .white
-        extBadge.wantsLayer = true
-        extBadge.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.62).cgColor
-        extBadge.layer?.cornerRadius = 4
-        extBadge.layer?.masksToBounds = true
-        extBadge.alignment = .center
-        extBadge.translatesAutoresizingMaskIntoConstraints = false
-        thumbContainer.addSubview(extBadge)
-
-        activeDot.wantsLayer = true
-        activeDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-        activeDot.layer?.cornerRadius = 4
-        activeDot.layer?.borderWidth = 1
-        activeDot.layer?.borderColor = NSColor.black.withAlphaComponent(0.5).cgColor
-        activeDot.isHidden = true
-        activeDot.translatesAutoresizingMaskIntoConstraints = false
-        thumbContainer.addSubview(activeDot)
-
-        titleLabel.stringValue = fileURL.deletingPathExtension().lastPathComponent
-        titleLabel.font = .systemFont(ofSize: 11)
-        titleLabel.textColor = .labelColor
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.alignment = .center
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(titleLabel)
-
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 132),
-            heightAnchor.constraint(equalToConstant: 96),
-
-            thumbContainer.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            thumbContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            thumbContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            thumbContainer.heightAnchor.constraint(equalToConstant: 70),
-
-            extBadge.trailingAnchor.constraint(equalTo: thumbContainer.trailingAnchor, constant: -4),
-            extBadge.bottomAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: -4),
-            extBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 30),
-            extBadge.heightAnchor.constraint(equalToConstant: 14),
-
-            activeDot.topAnchor.constraint(equalTo: thumbContainer.topAnchor, constant: 5),
-            activeDot.leadingAnchor.constraint(equalTo: thumbContainer.leadingAnchor, constant: 5),
-            activeDot.widthAnchor.constraint(equalToConstant: 8),
-            activeDot.heightAnchor.constraint(equalToConstant: 8),
-
-            titleLabel.topAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: 3),
-            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-        ])
-
-        updateAppearance()
-    }
-
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        thumbLayer.frame = thumbContainer.bounds
-        CATransaction.commit()
-    }
-
-    func setThumbnail(_ cgImage: CGImage?) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        thumbLayer.contents = cgImage
-        CATransaction.commit()
-    }
-
-    private func updateAppearance() {
-        activeDot.isHidden = !isActiveDesktop
-        if isSelected {
-            layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.22).cgColor
-            layer?.borderWidth = 1.5
-            layer?.borderColor = NSColor.controlAccentColor.cgColor
-        } else {
-            layer?.backgroundColor = NSColor(white: 1, alpha: 0.04).cgColor
-            layer?.borderWidth = 1
-            layer?.borderColor = NSColor(white: 1, alpha: 0.07).cgColor
+        MediaSupport.noAnim {
+            placeholderLayer.frame = bezel.bounds
+            playerLayer.frame = bezel.bounds
         }
     }
 
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount >= 2 {
-            onApply?(fileURL)
-        } else {
-            onSelect?(fileURL)
-        }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        droppedURL(sender) != nil ? .copy : []
     }
-}
-
-// MARK: - Key-Handling Floating Window
-
-private final class PreviewPanelWindow: NSWindow {
-    var onKeyEvent: ((NSEvent) -> Bool)?
-
-    override func keyDown(with event: NSEvent) {
-        if onKeyEvent?(event) == true { return }
-        super.keyDown(with: event)
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let url = droppedURL(sender) else { return false }
+        onDropFile?(url)
+        return true
+    }
+    private func droppedURL(_ info: NSDraggingInfo) -> URL? {
+        (info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?
+            .first(where: MediaSupport.isSupported)
     }
 }
 
@@ -372,9 +257,11 @@ final class WallpaperPreviewController: NSWindowController, NSWindowDelegate {
 
     private let previewPlayer = AVQueuePlayer()
     private var previewLooper: AVPlayerLooper?
+    private var keyMonitor: Any?
     private var previewPaused = false
     private var previewToken = 0
     private var scanToken = 0
+    private var metadataTask: Task<Void, Never>?
 
     private var activeDesktopURL: URL?
     private var activePlayableURL: URL?
@@ -385,33 +272,17 @@ final class WallpaperPreviewController: NSWindowController, NSWindowDelegate {
     private var folderFiles: [URL] = []
     private var selectedURL: URL?
     private var previewGravity: AVLayerVideoGravity
-
-    private let stageView = PreviewStageView()
-    private let fileNameLabel = NSTextField(labelWithString: "未选择壁纸")
-    private let metaLabel = NSTextField(labelWithString: "")
-    private let fillSegment = NSSegmentedControl(labels: ["铺满", "完整", "拉伸"], trackingMode: .selectOne, target: nil, action: nil)
-    private let playPauseButton = NSButton()
-    private let applyButton = NSButton(title: "应用到桌面", target: nil, action: nil)
-
-    private let folderLabel = NSTextField(labelWithString: "壁纸目录")
-    private let stripScrollView = NSScrollView()
-    private let stripStack = NSStackView()
     private var cardViews: [ThumbnailCardView] = []
-    private var metadataTask: Task<Void, Never>?
+    private let rootView = PreviewRootView(frame: NSRect(x: 0, y: 0, width: 680, height: 520))
 
-    init(
-        activeURL: URL?,
-        activePlayableURL: URL?,
-        fillMode: AVLayerVideoGravity,
-        playbackRate: Float
-    ) {
+    init(activeURL: URL?, activePlayableURL: URL?, fillMode: AVLayerVideoGravity, playbackRate: Float) {
         self.activeDesktopURL = activeURL
         self.activePlayableURL = activePlayableURL
         self.activeDesktopGravity = fillMode
         self.previewGravity = fillMode
         self.playbackRate = playbackRate
 
-        let win = PreviewPanelWindow(
+        let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 680, height: 520),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -427,26 +298,41 @@ final class WallpaperPreviewController: NSWindowController, NSWindowDelegate {
 
         super.init(window: win)
         win.delegate = self
-        win.onKeyEvent = { [weak self] event in
-            self?.handleKeyDown(event) ?? false
+        win.contentView = rootView
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            guard let self, ev.window === self.window, self.handleKey(ev) else { return ev }
+            return nil
         }
 
-        configurePreviewPlayer()
-        setupContent(in: win)
-        win.center()
+        MediaSupport.configurePlayer(previewPlayer, rate: playbackRate)
+        if let s = NSScreen.main ?? NSScreen.screens.first {
+            rootView.aspectRatio = s.frame.width / max(1, s.frame.height)
+        }
+        applyStageGravity(previewGravity)
 
+        rootView.onDropFile = { [weak self] in self?.loadFolder($0.deletingLastPathComponent(), selecting: $0) }
+        rootView.fillSegment.target = self
+        rootView.fillSegment.action = #selector(fillChanged)
+        rootView.fillSegment.selectedSegment = previewGravity == .resizeAspect ? 1 : (previewGravity == .resize ? 2 : 0)
+        rootView.playPauseBtn.target = self
+        rootView.playPauseBtn.action = #selector(togglePlay)
+        rootView.applyBtn.target = self
+        rootView.applyBtn.action = #selector(applyCurrent)
+        rootView.folderBtn.target = self
+        rootView.folderBtn.action = #selector(pickFolder)
+        rootView.fileBtn.target = self
+        rootView.fileBtn.action = #selector(pickFile)
+
+        win.center()
         if let activeURL {
             loadFolder(activeURL.deletingLastPathComponent(), selecting: activeURL)
-        } else if let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first {
-            loadFolder(pictures, selecting: nil)
+        } else if let pics = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first {
+            loadFolder(pics, selecting: nil)
         } else {
-            stageView.showEmpty("点击下方「选择文件」或拖入视频 / 动态 WebP 预览")
+            showEmpty("点击下方「选择文件」或拖入视频 / 动态 WebP 预览")
         }
     }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
+    required init?(coder: NSCoder) { fatalError() }
 
     func updateDesktopState(activeURL: URL?, activePlayableURL: URL?, fillMode: AVLayerVideoGravity, playbackRate: Float) {
         self.activeDesktopURL = activeURL
@@ -454,272 +340,131 @@ final class WallpaperPreviewController: NSWindowController, NSWindowDelegate {
         self.activeDesktopGravity = fillMode
         self.playbackRate = playbackRate
         previewPlayer.defaultRate = playbackRate
-        if !previewPaused && previewLooper != nil {
-            previewPlayer.rate = playbackRate
-        }
-        updateCardHighlights()
+        if !previewPaused && previewLooper != nil { previewPlayer.rate = playbackRate }
+        updateCardStates()
         updateApplyButton()
     }
 
     func windowWillClose(_ notification: Notification) {
-        tearDownPreviewPlayback()
+        if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
+        stopPreview()
         metadataTask?.cancel()
         cardViews.removeAll()
         onClose?()
     }
 
-    // MARK: - Setup
+    // MARK: - Stage Helpers
 
-    private func configurePreviewPlayer() {
-        previewPlayer.isMuted = true
-        previewPlayer.volume = 0
-        previewPlayer.actionAtItemEnd = .none
-        previewPlayer.automaticallyWaitsToMinimizeStalling = false
-        previewPlayer.preventsDisplaySleepDuringVideoPlayback = false
-        previewPlayer.defaultRate = playbackRate
+    private func applyStageGravity(_ g: AVLayerVideoGravity) {
+        let cg: CALayerContentsGravity = g == .resizeAspect ? .resizeAspect : (g == .resize ? .resize : .resizeAspectFill)
+        MediaSupport.noAnim {
+            rootView.playerLayer.videoGravity = g
+            rootView.placeholderLayer.contentsGravity = cg
+        }
     }
 
-    private func setupContent(in win: NSWindow) {
-        let root = DropContainerView(frame: win.contentView?.bounds ?? .zero)
-        root.material = .underWindowBackground
-        root.blendingMode = .behindWindow
-        root.state = .active
-        root.autoresizingMask = [.width, .height]
-        root.onDropFile = { [weak self] url in
-            self?.loadFolder(url.deletingLastPathComponent(), selecting: url)
+    private func setLoading(_ text: String?) {
+        if let text {
+            rootView.statusLabel.stringValue = text
+            rootView.statusBadge.isHidden = false
+            rootView.statusSpinner.startAnimation(nil)
+            rootView.needsLayout = true
+        } else {
+            rootView.statusSpinner.stopAnimation(nil)
+            rootView.statusBadge.isHidden = true
         }
-        win.contentView = root
-
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
-            stageView.screenAspectRatio = screen.frame.width / max(1, screen.frame.height)
-        }
-        stageView.videoGravity = previewGravity
-        stageView.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stageView)
-
-        let infoStack = NSStackView()
-        infoStack.orientation = .vertical
-        infoStack.alignment = .leading
-        infoStack.spacing = 2
-        infoStack.translatesAutoresizingMaskIntoConstraints = false
-
-        fileNameLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        fileNameLabel.textColor = .labelColor
-        fileNameLabel.lineBreakMode = .byTruncatingMiddle
-        fileNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        metaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        metaLabel.textColor = .secondaryLabelColor
-        metaLabel.lineBreakMode = .byTruncatingTail
-        metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        infoStack.addArrangedSubview(fileNameLabel)
-        infoStack.addArrangedSubview(metaLabel)
-
-        fillSegment.segmentStyle = .rounded
-        fillSegment.controlSize = .small
-        fillSegment.target = self
-        fillSegment.action = #selector(fillSegmentChanged)
-        syncFillSegment()
-
-        playPauseButton.bezelStyle = .rounded
-        playPauseButton.controlSize = .small
-        playPauseButton.image = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: "暂停")
-        playPauseButton.target = self
-        playPauseButton.action = #selector(togglePreviewPlayPause)
-        playPauseButton.toolTip = "暂停 / 播放预览（空格）"
-
-        applyButton.bezelStyle = .rounded
-        applyButton.controlSize = .regular
-        applyButton.keyEquivalent = "\r"
-        applyButton.target = self
-        applyButton.action = #selector(applyCurrentPreview)
-
-        let controlRow = NSStackView(views: [infoStack, fillSegment, playPauseButton, applyButton])
-        controlRow.orientation = .horizontal
-        controlRow.alignment = .centerY
-        controlRow.spacing = 10
-        controlRow.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(controlRow)
-
-        let divider = NSBox()
-        divider.boxType = .separator
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(divider)
-
-        folderLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        folderLabel.textColor = .secondaryLabelColor
-        folderLabel.lineBreakMode = .byTruncatingTail
-
-        let chooseFolderBtn = NSButton(title: "切换文件夹", target: self, action: #selector(chooseFolder))
-        chooseFolderBtn.bezelStyle = .rounded
-        chooseFolderBtn.controlSize = .small
-
-        let chooseFileBtn = NSButton(title: "选择文件", target: self, action: #selector(chooseSingleFile))
-        chooseFileBtn.bezelStyle = .rounded
-        chooseFileBtn.controlSize = .small
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let folderRow = NSStackView(views: [folderLabel, spacer, chooseFolderBtn, chooseFileBtn])
-        folderRow.orientation = .horizontal
-        folderRow.alignment = .centerY
-        folderRow.spacing = 8
-        folderRow.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(folderRow)
-
-        stripStack.orientation = .horizontal
-        stripStack.alignment = .centerY
-        stripStack.spacing = 10
-        stripStack.edgeInsets = NSEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
-        stripStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let clipView = NSClipView()
-        clipView.drawsBackground = false
-        let docView = NSView()
-        docView.translatesAutoresizingMaskIntoConstraints = false
-        docView.addSubview(stripStack)
-        stripScrollView.contentView = clipView
-        stripScrollView.documentView = docView
-        stripScrollView.drawsBackground = false
-        stripScrollView.hasHorizontalScroller = true
-        stripScrollView.hasVerticalScroller = false
-        stripScrollView.autohidesScrollers = true
-        stripScrollView.borderType = .noBorder
-        stripScrollView.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stripScrollView)
-
-        NSLayoutConstraint.activate([
-            stageView.topAnchor.constraint(equalTo: root.topAnchor, constant: 34),
-            stageView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            stageView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            stageView.bottomAnchor.constraint(equalTo: controlRow.topAnchor, constant: -14),
-
-            controlRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            controlRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            controlRow.bottomAnchor.constraint(equalTo: divider.topAnchor, constant: -12),
-            controlRow.heightAnchor.constraint(equalToConstant: 36),
-
-            divider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            divider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            divider.bottomAnchor.constraint(equalTo: folderRow.topAnchor, constant: -10),
-
-            folderRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            folderRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            folderRow.bottomAnchor.constraint(equalTo: stripScrollView.topAnchor, constant: -6),
-
-            stripScrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            stripScrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            stripScrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
-            stripScrollView.heightAnchor.constraint(equalToConstant: 108),
-
-            stripStack.topAnchor.constraint(equalTo: docView.topAnchor),
-            stripStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
-            stripStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
-            stripStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
-            docView.heightAnchor.constraint(equalTo: stripScrollView.heightAnchor),
-        ])
     }
 
-    // MARK: - Folder Scanning & Thumbnails
+    private func showEmpty(_ text: String) {
+        stopPreview()
+        MediaSupport.noAnim {
+            rootView.placeholderLayer.contents = nil
+            rootView.placeholderLayer.isHidden = true
+        }
+        rootView.emptyLabel.stringValue = text
+        rootView.emptyLabel.isHidden = false
+        setLoading(nil)
+    }
 
-    private func loadFolder(_ folderURL: URL, selecting targetURL: URL?) {
+    // MARK: - Folder Scan & Thumbnails
+
+    private func loadFolder(_ folderURL: URL, selecting target: URL?) {
         currentFolderURL = folderURL
         scanToken += 1
         let token = scanToken
-        folderLabel.stringValue = "扫描目录：\(folderURL.lastPathComponent)…"
+        rootView.folderLabel.stringValue = "扫描目录：\(folderURL.lastPathComponent)…"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let files = Self.scanSupportedFiles(in: folderURL, ensuring: targetURL)
+            var files: [URL] = []
+            if let items = try? FileManager.default.contentsOfDirectory(
+                at: folderURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+            ) {
+                for url in items {
+                    if MediaSupport.isVideo(url) {
+                        files.append(url)
+                    } else if MediaSupport.isAnimatedImage(url),
+                              let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                              CGImageSourceGetCount(src) > 1 {
+                        files.append(url)
+                    }
+                }
+            }
+            if let target, !files.contains(where: { $0.standardizedFileURL == target.standardizedFileURL }) {
+                files.insert(target, at: 0)
+            }
+            files.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+
             DispatchQueue.main.async {
                 guard let self, self.scanToken == token else { return }
                 self.folderFiles = files
-                self.folderLabel.stringValue = "\(folderURL.lastPathComponent)（\(files.count) 项动态壁纸）"
+                self.rootView.folderLabel.stringValue = "\(folderURL.lastPathComponent)（\(files.count) 项动态壁纸）"
                 self.rebuildStrip()
-
-                let nextSelection = targetURL ?? files.first
-                if let nextSelection {
-                    self.previewFile(at: nextSelection)
+                if let pick = target ?? files.first {
+                    self.previewFile(at: pick)
                 } else {
                     self.selectedURL = nil
-                    self.fileNameLabel.stringValue = "该目录暂无动态壁纸"
-                    self.metaLabel.stringValue = "支持 .mov / .mp4 / .m4v 及动态 .webp / .gif"
-                    self.stageView.showEmpty("当前目录暂无可用动态壁纸，可切换目录或拖入文件")
+                    self.rootView.fileNameLabel.stringValue = "该目录暂无动态壁纸"
+                    self.rootView.metaLabel.stringValue = "支持 .mov / .mp4 / .m4v 及动态 .webp / .gif"
+                    self.showEmpty("当前目录暂无可用动态壁纸，可切换目录或拖入文件")
                     self.updateApplyButton()
                 }
             }
         }
     }
 
-    private static func scanSupportedFiles(in folderURL: URL, ensuring targetURL: URL?) -> [URL] {
-        let fm = FileManager.default
-        let videoExts: Set<String> = ["mov", "mp4", "m4v"]
-        let animExts: Set<String> = ["webp", "gif"]
-        var results: [URL] = []
-
-        if let items = try? fm.contentsOfDirectory(
-            at: folderURL,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for url in items {
-                let ext = url.pathExtension.lowercased()
-                if videoExts.contains(ext) {
-                    results.append(url)
-                } else if animExts.contains(ext) {
-                    if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                       CGImageSourceGetCount(src) > 1 {
-                        results.append(url)
-                    }
-                }
-            }
-        }
-
-        if let targetURL,
-           !results.contains(where: { $0.standardizedFileURL == targetURL.standardizedFileURL }) {
-            results.insert(targetURL, at: 0)
-        }
-
-        return results.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-    }
-
     private func readableURL(for url: URL) -> URL {
         if url.standardizedFileURL == activeDesktopURL?.standardizedFileURL,
-           let staged = activePlayableURL,
-           FileManager.default.isReadableFile(atPath: staged.path) {
+           let staged = activePlayableURL, FileManager.default.isReadableFile(atPath: staged.path) {
             return staged
         }
         return url
     }
 
     private func rebuildStrip() {
-        for view in stripStack.arrangedSubviews {
-            stripStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
+        rootView.stripDoc.subviews.forEach { $0.removeFromSuperview() }
         cardViews.removeAll()
 
+        let cardW: CGFloat = 132, cardH: CGFloat = 96, gap: CGFloat = 10
+        var x: CGFloat = 4
         for url in folderFiles {
-            let card = ThumbnailCardView(fileURL: url)
-            card.onSelect = { [weak self] picked in
-                self?.previewFile(at: picked)
-            }
+            let card = ThumbnailCardView(fileURL: url, frame: NSRect(x: x, y: 6, width: cardW, height: cardH))
+            card.onSelect = { [weak self] in self?.previewFile(at: $0) }
             card.onApply = { [weak self] picked in
                 guard let self else { return }
                 self.previewFile(at: picked)
                 self.onApplyWallpaper?(picked, self.previewGravity)
             }
-            stripStack.addArrangedSubview(card)
+            rootView.stripDoc.addSubview(card)
             cardViews.append(card)
-            loadThumbnailAsync(for: readableURL(for: url), into: card)
+            loadThumb(for: readableURL(for: url), into: card)
+            x += cardW + gap
         }
-        updateCardHighlights()
+        rootView.stripDoc.frame = NSRect(x: 0, y: 0, width: max(x, rootView.stripScroll.bounds.width), height: 108)
+        updateCardStates()
     }
 
-    private func loadThumbnailAsync(for url: URL, into card: ThumbnailCardView) {
-        let ext = url.pathExtension.lowercased()
-        if ext == "webp" || ext == "gif" {
+    private func loadThumb(for url: URL, into card: ThumbnailCardView) {
+        if MediaSupport.isAnimatedImage(url) {
             DispatchQueue.global(qos: .utility).async { [weak card] in
                 guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return }
                 let opts: [CFString: Any] = [
@@ -728,24 +473,19 @@ final class WallpaperPreviewController: NSWindowController, NSWindowDelegate {
                     kCGImageSourceCreateThumbnailWithTransform: true,
                 ]
                 guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return }
-                DispatchQueue.main.async {
-                    card?.setThumbnail(cg)
-                }
+                DispatchQueue.main.async { card?.setThumbnail(cg) }
             }
         } else {
             let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
             gen.appliesPreferredTrackTransform = true
             gen.maximumSize = CGSize(width: 260, height: 180)
             gen.generateCGImageAsynchronously(for: .zero) { [weak card] cg, _, _ in
-                guard let cg else { return }
-                DispatchQueue.main.async {
-                    card?.setThumbnail(cg)
-                }
+                if let cg { DispatchQueue.main.async { card?.setThumbnail(cg) } }
             }
         }
     }
 
-    // MARK: - Live Preview Playback
+    // MARK: - Playback & Metadata
 
     private func previewFile(at url: URL) {
         selectedURL = url
@@ -753,105 +493,93 @@ final class WallpaperPreviewController: NSWindowController, NSWindowDelegate {
         let token = previewToken
         previewPaused = false
 
-        let playSource = readableURL(for: url)
-        fileNameLabel.stringValue = url.lastPathComponent
-        fileNameLabel.toolTip = url.path
-        metaLabel.stringValue = "读取信息…"
-        updateCardHighlights()
+        let playURL = readableURL(for: url)
+        rootView.fileNameLabel.stringValue = url.lastPathComponent
+        rootView.fileNameLabel.toolTip = url.path
+        rootView.metaLabel.stringValue = "读取信息…"
+        updateCardStates()
         updateApplyButton()
-        updatePlayPauseButton()
-        loadMetadata(for: playSource, token: token)
+        updatePlayButton()
+        loadMetadata(for: playURL, token: token)
 
-        let ext = playSource.pathExtension.lowercased()
-        if ext == "webp" || ext == "gif" {
-            let cachedMov = WallpaperMediaHelper.cachedVideoURL(for: playSource)
-            if FileManager.default.fileExists(atPath: cachedMov.path) {
-                startPreviewVideo(at: cachedMov)
+        if MediaSupport.isAnimatedImage(playURL) {
+            let cached = MediaSupport.cachedVideoURL(for: playURL)
+            if FileManager.default.isReadableFile(atPath: cached.path) {
+                startPreview(at: cached)
                 return
             }
-
-            tearDownPreviewPlayback()
-            if let src = CGImageSourceCreateWithURL(playSource as CFURL, nil),
+            stopPreview()
+            if let src = CGImageSourceCreateWithURL(playURL as CFURL, nil),
                let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                stageView.showStaticPlaceholder(cg)
+                MediaSupport.noAnim {
+                    rootView.placeholderLayer.contents = cg
+                    rootView.placeholderLayer.isHidden = false
+                    rootView.playerLayer.isHidden = true
+                    rootView.emptyLabel.isHidden = true
+                }
             }
-            stageView.setLoading("正在生成动态预览…")
-
+            setLoading("正在生成动态预览…")
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 do {
-                    try AnimatedImageConverter.convertToMOV(inputURL: playSource, outputURL: cachedMov)
-                    WallpaperMediaHelper.pruneCache(excluding: cachedMov)
+                    try MediaSupport.convertAnimatedToMOV(inputURL: playURL, outputURL: cached)
+                    MediaSupport.pruneCache(excluding: cached)
                     DispatchQueue.main.async {
                         guard let self, self.previewToken == token else { return }
-                        self.stageView.setLoading(nil)
-                        self.startPreviewVideo(at: cachedMov)
+                        self.setLoading(nil)
+                        self.startPreview(at: cached)
                     }
                 } catch {
                     DispatchQueue.main.async {
                         guard let self, self.previewToken == token else { return }
-                        self.stageView.setLoading(nil)
-                        self.metaLabel.stringValue = error.localizedDescription
+                        self.setLoading(nil)
+                        self.rootView.metaLabel.stringValue = error.localizedDescription
                     }
                 }
             }
         } else {
-            stageView.setLoading(nil)
-            startPreviewVideo(at: playSource)
+            setLoading(nil)
+            startPreview(at: playURL)
         }
     }
 
-    private func startPreviewVideo(at videoURL: URL) {
-        tearDownPreviewPlayback()
-        let item = AVPlayerItem(asset: AVURLAsset(url: videoURL))
-        previewLooper = AVPlayerLooper(player: previewPlayer, templateItem: item)
-        stageView.attachPlayer(previewPlayer)
-
+    private func startPreview(at videoURL: URL) {
+        stopPreview()
+        previewLooper = AVPlayerLooper(player: previewPlayer, templateItem: AVPlayerItem(asset: AVURLAsset(url: videoURL)))
+        MediaSupport.noAnim {
+            rootView.playerLayer.player = previewPlayer
+            rootView.playerLayer.isHidden = false
+            rootView.placeholderLayer.isHidden = true
+            rootView.emptyLabel.isHidden = true
+        }
         previewPlayer.defaultRate = playbackRate
         if !previewPaused {
             previewPlayer.play()
             previewPlayer.rate = playbackRate
         }
-        updatePlayPauseButton()
+        updatePlayButton()
     }
 
-    private func tearDownPreviewPlayback() {
+    private func stopPreview() {
         previewPlayer.pause()
         previewLooper?.disableLooping()
         previewLooper = nil
         previewPlayer.removeAllItems()
-        stageView.attachPlayer(nil)
+        MediaSupport.noAnim {
+            rootView.playerLayer.player = nil
+            rootView.playerLayer.isHidden = true
+        }
     }
 
     private func loadMetadata(for url: URL, token: Int) {
         metadataTask?.cancel()
-        let sizeBytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        let sizeStr = ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
-        let ext = url.pathExtension.lowercased()
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 
-        if ext == "webp" || ext == "gif" {
+        if MediaSupport.isAnimatedImage(url) {
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return }
-                let count = CGImageSourceGetCount(src)
-                let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-                let w = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
-                let h = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
-                var dur = 0.0
-                for i in 0..<count {
-                    let p = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any]
-                    let dict = (p?[kCGImagePropertyWebPDictionary] as? [CFString: Any])
-                        ?? (p?[kCGImagePropertyGIFDictionary] as? [CFString: Any])
-                    let d = (dict?[kCGImagePropertyWebPUnclampedDelayTime] as? Double)
-                        ?? (dict?[kCGImagePropertyWebPDelayTime] as? Double)
-                        ?? (dict?[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
-                        ?? (dict?[kCGImagePropertyGIFDelayTime] as? Double)
-                        ?? (1.0 / 15.0)
-                    dur += max(0.01, d)
-                }
-                let fps = dur > 0 ? Double(count) / dur : 0
-                let text = String(format: "%d × %d · %.0f fps · %.1fs · %@", w, h, fps, dur, sizeStr)
+                let text = MediaSupport.animatedInfo(for: url, sizeText: sizeStr) ?? sizeStr
                 DispatchQueue.main.async {
-                    guard let self, self.previewToken == token else { return }
-                    self.metaLabel.stringValue = text
+                    if let self, self.previewToken == token { self.rootView.metaLabel.stringValue = text }
                 }
             }
             return
@@ -859,113 +587,76 @@ final class WallpaperPreviewController: NSWindowController, NSWindowDelegate {
 
         metadataTask = Task { [weak self] in
             let asset = AVURLAsset(url: url)
-            do {
-                let duration = try await asset.load(.duration)
-                let tracks = try await asset.loadTracks(withMediaType: .video)
-                var summary = sizeStr
-                if let track = tracks.first {
-                    let (natSize, transform, fps) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate)
-                    let rect = CGRect(origin: .zero, size: natSize).applying(transform)
-                    let w = Int(abs(rect.width).rounded())
-                    let h = Int(abs(rect.height).rounded())
-                    let sec = CMTimeGetSeconds(duration)
-                    summary = String(format: "%d × %d · %.0f fps · %.1fs · %@", w, h, fps, sec.isFinite ? sec : 0, sizeStr)
-                }
-                await MainActor.run {
-                    guard let self, self.previewToken == token else { return }
-                    self.metaLabel.stringValue = summary
-                }
-            } catch {
-                await MainActor.run {
-                    guard let self, self.previewToken == token else { return }
-                    self.metaLabel.stringValue = sizeStr
-                }
+            var text = sizeStr
+            if let dur = try? await asset.load(.duration),
+               let track = (try? await asset.loadTracks(withMediaType: .video))?.first,
+               let (size, transform, fps) = try? await track.load(.naturalSize, .preferredTransform, .nominalFrameRate) {
+                let rect = CGRect(origin: .zero, size: size).applying(transform)
+                let sec = CMTimeGetSeconds(dur)
+                text = String(format: "%d × %d · %.0f fps · %.1fs · %@",
+                              Int(abs(rect.width).rounded()), Int(abs(rect.height).rounded()),
+                              fps, sec.isFinite ? sec : 0, sizeStr)
+            }
+            await MainActor.run {
+                if let self, self.previewToken == token { self.rootView.metaLabel.stringValue = text }
             }
         }
     }
 
-    // MARK: - UI Sync & Actions
+    // MARK: - Actions & State
 
-    private func syncFillSegment() {
-        switch previewGravity {
-        case .resizeAspect: fillSegment.selectedSegment = 1
-        case .resize: fillSegment.selectedSegment = 2
-        default: fillSegment.selectedSegment = 0
-        }
-    }
-
-    private func updateCardHighlights() {
-        for card in cardViews {
-            card.isSelected = (card.fileURL.standardizedFileURL == selectedURL?.standardizedFileURL)
-            card.isActiveDesktop = (card.fileURL.standardizedFileURL == activeDesktopURL?.standardizedFileURL)
+    private func updateCardStates() {
+        for c in cardViews {
+            c.isSelected = (c.fileURL.standardizedFileURL == selectedURL?.standardizedFileURL)
+            c.isActiveDesktop = (c.fileURL.standardizedFileURL == activeDesktopURL?.standardizedFileURL)
         }
     }
 
     private func updateApplyButton() {
         guard let selectedURL else {
-            applyButton.isEnabled = false
-            applyButton.title = "应用到桌面"
+            rootView.applyBtn.isEnabled = false
+            rootView.applyBtn.title = "应用到桌面"
             return
         }
         let sameFile = selectedURL.standardizedFileURL == activeDesktopURL?.standardizedFileURL
         let sameFill = previewGravity == activeDesktopGravity
-        if sameFile && sameFill {
-            applyButton.isEnabled = false
-            applyButton.title = "当前使用中"
-        } else {
-            applyButton.isEnabled = true
-            applyButton.title = sameFile ? "应用填充模式" : "应用到桌面"
-        }
+        rootView.applyBtn.isEnabled = !(sameFile && sameFill)
+        rootView.applyBtn.title = (sameFile && sameFill) ? "当前使用中" : (sameFile ? "应用填充模式" : "应用到桌面")
+        rootView.needsLayout = true
     }
 
-    private func updatePlayPauseButton() {
-        let name = previewPaused ? "play.fill" : "pause.fill"
-        playPauseButton.image = NSImage(systemSymbolName: name, accessibilityDescription: previewPaused ? "播放" : "暂停")
-        playPauseButton.isEnabled = previewLooper != nil
+    private func updatePlayButton() {
+        rootView.playPauseBtn.image = NSImage(systemSymbolName: previewPaused ? "play.fill" : "pause.fill", accessibilityDescription: nil)
+        rootView.playPauseBtn.isEnabled = previewLooper != nil
     }
 
-    private func handleKeyDown(_ event: NSEvent) -> Bool {
+    private func handleKey(_ event: NSEvent) -> Bool {
         switch event.keyCode {
-        case 53: // Esc
-            close()
-            return true
-        case 49: // Space
-            togglePreviewPlayPause()
-            return true
-        case 123: // Left arrow
-            stepSelection(by: -1)
-            return true
-        case 124: // Right arrow
-            stepSelection(by: 1)
-            return true
-        default:
-            return false
+        case 53: close(); return true
+        case 49: togglePlay(); return true
+        case 123: step(-1); return true
+        case 124: step(1); return true
+        default: return false
         }
     }
 
-    private func stepSelection(by delta: Int) {
+    private func step(_ delta: Int) {
         guard !folderFiles.isEmpty else { return }
-        let idx = folderFiles.firstIndex { $0.standardizedFileURL == selectedURL?.standardizedFileURL } ?? 0
-        let next = max(0, min(folderFiles.count - 1, idx + delta))
-        if next != idx {
+        let i = folderFiles.firstIndex { $0.standardizedFileURL == selectedURL?.standardizedFileURL } ?? 0
+        let next = max(0, min(folderFiles.count - 1, i + delta))
+        if next != i {
             previewFile(at: folderFiles[next])
-            if next < cardViews.count {
-                cardViews[next].scrollToVisible(cardViews[next].bounds)
-            }
+            if next < cardViews.count { cardViews[next].scrollToVisible(cardViews[next].bounds) }
         }
     }
 
-    @objc private func fillSegmentChanged() {
-        switch fillSegment.selectedSegment {
-        case 1: previewGravity = .resizeAspect
-        case 2: previewGravity = .resize
-        default: previewGravity = .resizeAspectFill
-        }
-        stageView.videoGravity = previewGravity
+    @objc private func fillChanged() {
+        previewGravity = rootView.fillSegment.selectedSegment == 1 ? .resizeAspect : (rootView.fillSegment.selectedSegment == 2 ? .resize : .resizeAspectFill)
+        applyStageGravity(previewGravity)
         updateApplyButton()
     }
 
-    @objc private func togglePreviewPlayPause() {
+    @objc private func togglePlay() {
         guard previewLooper != nil else { return }
         previewPaused.toggle()
         if previewPaused {
@@ -975,38 +666,20 @@ final class WallpaperPreviewController: NSWindowController, NSWindowDelegate {
             previewPlayer.play()
             previewPlayer.rate = playbackRate
         }
-        updatePlayPauseButton()
+        updatePlayButton()
     }
 
-    @objc private func applyCurrentPreview() {
-        guard let selectedURL else { return }
-        onApplyWallpaper?(selectedURL, previewGravity)
+    @objc private func applyCurrent() {
+        if let selectedURL { onApplyWallpaper?(selectedURL, previewGravity) }
     }
 
-    @objc private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.title = "选择壁纸文件夹"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        if let currentFolderURL { panel.directoryURL = currentFolderURL }
-
-        if panel.runModal() == .OK, let dir = panel.url {
-            loadFolder(dir, selecting: nil)
-        }
+    @objc private func pickFolder() {
+        let p = MediaSupport.makeOpenPanel(title: "选择壁纸文件夹", directories: true, initialDir: currentFolderURL)
+        if p.runModal() == .OK, let dir = p.url { loadFolder(dir, selecting: nil) }
     }
 
-    @objc private func chooseSingleFile() {
-        let panel = NSOpenPanel()
-        panel.title = "选择动态壁纸文件"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie, .webP, .gif, .movie]
-        if let currentFolderURL { panel.directoryURL = currentFolderURL }
-
-        if panel.runModal() == .OK, let file = panel.url {
-            loadFolder(file.deletingLastPathComponent(), selecting: file)
-        }
+    @objc private func pickFile() {
+        let p = MediaSupport.makeOpenPanel(title: "选择动态壁纸文件", directories: false, initialDir: currentFolderURL)
+        if p.runModal() == .OK, let file = p.url { loadFolder(file.deletingLastPathComponent(), selecting: file) }
     }
 }

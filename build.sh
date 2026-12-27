@@ -9,7 +9,10 @@ BIN_PATH="$MACOS_DIR/LiveWallpaper"
 mkdir -p "$MACOS_DIR"
 cp "$SCRIPT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
 
-swiftc -Osize -whole-module-optimization -swift-version 5 \
+swiftc -Osize -whole-module-optimization -gnone -parse-as-library -swift-version 5 \
+  -Xfrontend -disable-reflection-names \
+  -Xlinker -dead_strip \
+  -Xlinker -dead_strip_dylibs \
   -framework AppKit \
   -framework AVFoundation \
   -framework CoreGraphics \
@@ -17,11 +20,11 @@ swiftc -Osize -whole-module-optimization -swift-version 5 \
   -framework CoreVideo \
   -framework ImageIO \
   -framework UniformTypeIdentifiers \
-  "$SCRIPT_DIR/Sources/WebPConverter.swift" \
+  "$SCRIPT_DIR/Sources/MediaSupport.swift" \
   "$SCRIPT_DIR/Sources/PreviewWindow.swift" \
-  "$SCRIPT_DIR/Sources/main.swift" \
+  "$SCRIPT_DIR/Sources/App.swift" \
   -o "$BIN_PATH"
 
-strip -x "$BIN_PATH"
+strip "$BIN_PATH"
 codesign --force --deep --sign - "$APP_DIR"
 echo "Built and signed: $APP_DIR ($(du -sh "$APP_DIR" | cut -f1))"
