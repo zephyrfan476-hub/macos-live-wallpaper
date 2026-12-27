@@ -1,0 +1,8 @@
+.DS_Store
+*.app
+*.mov
+*.mp4
+*.m4v
+*.webp
+*.gif
+.build/
